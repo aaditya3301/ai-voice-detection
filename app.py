@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException, Header, Depends
 from pydantic import BaseModel, Field
 import base64
+import hmac
 import io
 import librosa
 import numpy as np
@@ -21,7 +22,7 @@ app = FastAPI(
 )
 
 # Configuration
-VALID_API_KEY = "voice_api_5f4090eeb14e57977536228b1130da36b158fe8e"  # Change this to a secure random string
+VALID_API_KEY = os.getenv("API_KEY", "").strip()
 MODEL_PATH = "models/voice_detector_best.pth"
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 SAMPLE_RATE = 16000
@@ -63,6 +64,8 @@ model = None
 async def load_model():
     """Load model when the API starts (fixes Windows multiprocessing issue)"""
     global processor, model
+    if len(VALID_API_KEY) < 32:
+        raise RuntimeError('Configure a unique API_KEY of at least 32 characters')
     
     # Download model from Hugging Face if not present
     if not Path(MODEL_PATH).exists():
@@ -91,20 +94,20 @@ async def load_model():
     
     # Load trained weights
     if Path(MODEL_PATH).exists():
-        checkpoint = torch.load(MODEL_PATH, map_location=DEVICE, weights_only=False)
+        checkpoint = torch.load(MODEL_PATH, map_location=DEVICE, weights_only=True)
         model.load_state_dict(checkpoint['model_state_dict'])
         model.eval()
         print(f"✅ Model loaded successfully from {MODEL_PATH}")
         print(f"   Validation Accuracy: {checkpoint['val_acc']:.2f}%")
     else:
         print(f"⚠️  Model file not found at {MODEL_PATH}")
-        print("   API will run in demo mode with placeholder predictions")
+        raise RuntimeError('Trained model checkpoint is unavailable; refusing placeholder predictions')
 
 # Request model (matching hackathon requirements)
 class VoiceRequest(BaseModel):
     language: str = Field(..., alias="Language", description="Language code (en, hi, ta, ml, te)")
     audioFormat: str = Field(..., alias="Audio Format", description="Audio format (mp3, wav, etc.)")
-    audioBase64: str = Field(..., alias="Audio Base64 Format", description="Base64-encoded audio")
+    audioBase64: str = Field(..., alias="Audio Base64 Format", description="Base64-encoded audio", max_length=14_000_000)
     
     class Config:
         populate_by_name = True  # Allow both field name and alias
@@ -118,10 +121,12 @@ class VoiceResponse(BaseModel):
 # API Key authentication
 async def verify_api_key(x_api_key: Optional[str] = Header(None)):
     """Verify API key from x-api-key header"""
+    if len(VALID_API_KEY) < 32:
+        raise HTTPException(status_code=503, detail='API authentication not configured')
     if not x_api_key:
         raise HTTPException(status_code=401, detail="x-api-key header missing")
     
-    if x_api_key != VALID_API_KEY:
+    if not hmac.compare_digest(x_api_key.encode(), VALID_API_KEY.encode()):
         raise HTTPException(status_code=401, detail="Invalid API key")
     
     return x_api_key
@@ -135,16 +140,20 @@ def decode_audio(base64_audio: str):
             base64_audio = base64_audio.split(',')[1]
         
         # Decode Base64
-        audio_bytes = base64.b64decode(base64_audio)
+        audio_bytes = base64.b64decode(base64_audio, validate=True)
+        if len(audio_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail='Audio exceeds 10 MiB limit')
         
         # Load audio using librosa
         audio_io = io.BytesIO(audio_bytes)
-        audio, sr = librosa.load(audio_io, sr=SAMPLE_RATE)
+        audio, sr = librosa.load(audio_io, sr=SAMPLE_RATE, duration=MAX_DURATION)
         
         return audio, sr
     
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to decode audio: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="Failed to decode audio")
 
 def preprocess_audio(audio, sr):
     """Preprocess audio for model input"""
@@ -196,21 +205,9 @@ def classify_voice(audio_tensor):
         raise HTTPException(status_code=500, detail=f"Classification failed: {str(e)}")
 
 def generate_explanation(classification_type, confidence):
-    """Generate human-readable explanation based on classification"""
-    if classification_type == "ai":
-        if confidence > 0.9:
-            return "Very high confidence: Detected consistent spectral patterns and unnatural prosody characteristic of synthetic voice generation."
-        elif confidence > 0.75:
-            return "High confidence: Audio exhibits regularized pitch variations and uniform energy distribution typical of AI-generated speech."
-        else:
-            return "Moderate confidence: Some synthetic patterns detected, but with natural-like variations present."
-    else:  # human
-        if confidence > 0.9:
-            return "Very high confidence: Natural breathing patterns, irregular micro-pauses, and authentic vocal tract resonance detected."
-        elif confidence > 0.75:
-            return "High confidence: Organic voice characteristics including natural pitch variations and authentic speech dynamics observed."
-        else:
-            return "Moderate confidence: Predominantly human voice features with some regularities that may indicate post-processing."
+    """Report model output without inventing observable acoustic evidence."""
+    label = "AI-generated" if classification_type == "ai" else "human"
+    return f"Model predicted {label} with a score of {confidence:.2f}. This is not proof of provenance."
 
 # API Endpoints
 @app.get("/")

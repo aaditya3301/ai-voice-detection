@@ -1,11 +1,12 @@
 import requests
+import os
 import base64
 import json
 from pathlib import Path
 
 # Configuration
 API_URL = "http://localhost:8000"
-API_KEY = "voice_api_5f4090eeb14e57977536228b1130da36b158fe8e"  # Must match the key in app.py
+API_KEY = os.getenv("API_KEY", "").strip()
 
 def encode_audio_file(file_path):
     """Encode audio file to Base64"""
